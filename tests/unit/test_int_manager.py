@@ -2642,7 +2642,7 @@ class TestINTManager:
         else:
             assert sorted(int_manager._add_pps_evc_ids.call_args[0][0]) == tracked
 
-    async def test_disable_int_failed_pps_discarded(self, monkeypatch) -> None:
+    async def test_disable_int_failed_pps_discarded(self) -> None:
         """If removing fails, only the EVCs that weren't in the failed send,
         which got disabled, have their proxy ports discarded."""
         int_manager = INTManager(MagicMock())

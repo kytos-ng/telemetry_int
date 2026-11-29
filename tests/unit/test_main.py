@@ -1,7 +1,7 @@
 # pylint: disable=too-many-lines
 """Test Main methods."""
 
-# pylint: disable=too-many-lines
+# pylint: disable=too-many-lines,too-many-arguments
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
