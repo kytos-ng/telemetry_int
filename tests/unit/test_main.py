@@ -1,7 +1,8 @@
 # pylint: disable=too-many-lines
 """Test Main methods."""
 
-# pylint: disable=too-many-lines
+# pylint: disable=too-many-lines,too-many-arguments
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from napps.kytos.telemetry_int.exceptions import (
     EVCError,
     EVCNotFound,
     FlowsNotFound,
+    FlowsSendError,
     ProxyPortShared,
 )
 from napps.kytos.telemetry_int.kytos_api_helper import UnrecoverableError
@@ -630,6 +632,21 @@ class TestMain:
         assert log_mock.error.call_count == 1
         assert api_mock.add_evcs_metadata.call_count == 1
 
+    async def test_on_evc_deployed_flows_failed(self, monkeypatch) -> None:
+        """If deploying fails sending the INT flows, INT is kept enabled DOWN
+        with the failed status, it isn't disabled."""
+        content = {"metadata": {"telemetry": {"enabled": True}}, "id": "some_id"}
+        api_mock, log_mock = AsyncMock(), MagicMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.log", log_mock)
+        self.napp.int_manager.redeploy_int = AsyncMock(
+            side_effect=FlowsSendError("boom")
+        )
+        await self.napp.on_evc_deployed(KytosEvent(content=content))
+        api_mock.add_evcs_metadata.assert_not_called()
+        assert log_mock.error.call_count == 1
+        assert "check_consistency" in log_mock.error.call_args[0][0]
+
     async def test_on_evc_deleted(self) -> None:
         """Test on_evc_deleted."""
         content = {"metadata": {"telemetry": {"enabled": True}}, "id": "some_id"}
@@ -731,6 +748,56 @@ class TestMain:
         await self.napp.on_link_up(KytosEvent(content={"link": MagicMock()}))
         assert self.napp.int_manager.handle_pp_link_up.call_count == 1
 
+    @pytest.mark.parametrize(
+        "exc", [UnrecoverableError("boom"), RetryError(MagicMock())]
+    )
+    @pytest.mark.parametrize(
+        "handler,method,content",
+        [
+            ("on_evc_deleted", "disable_int", {"enabled": True}),
+            ("on_evc_undeployed", "remove_int_flows", {"enabled": False}),
+            ("on_evc_redeployed_link", "redeploy_int", {"enabled": True}),
+            (
+                "on_evc_error_redeployed_link_down",
+                "remove_int_flows",
+                {"enabled": True},
+            ),
+            ("on_partial_flows", "handle_partial_flows", {}),
+            ("on_link_down", "handle_pp_link_down", {"link": MagicMock()}),
+            ("on_link_up", "handle_pp_link_up", {"link": MagicMock()}),
+        ],
+    )
+    async def test_on_event_errors_logged(
+        self, monkeypatch, handler, method, content, exc
+    ) -> None:
+        """Event handlers log RetryError and UnrecoverableError, such as a
+        failure to send INT flows to flow_manager, instead of raising."""
+        main_log, utils_log = MagicMock(), MagicMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.log", main_log)
+        monkeypatch.setattr("napps.kytos.telemetry_int.utils.log", utils_log)
+        content = {
+            "id": "some_id",
+            "metadata": {"telemetry": {"enabled": True}},
+            **content,
+        }
+        setattr(self.napp.int_manager, method, AsyncMock(side_effect=exc))
+        await getattr(self.napp, handler)(KytosEvent(content=content))
+        getattr(self.napp.int_manager, method).assert_awaited_once()
+        assert main_log.error.call_count + utils_log.error.call_count == 1
+
+    async def test_on_flow_mod_error_errors_logged(self, monkeypatch) -> None:
+        """A failure to disable INT on an OFPT_ERROR is logged."""
+        flow, utils_log = MagicMock(), MagicMock()
+        flow.cookie = 0xA800000000000001
+        monkeypatch.setattr("napps.kytos.telemetry_int.utils.log", utils_log)
+        self.napp.int_manager.disable_int_ofpt_error = AsyncMock(
+            side_effect=UnrecoverableError("boom")
+        )
+        event = KytosEvent(content={"flow": flow, "error_command": "add"})
+        await self.napp.on_flow_mod_error(event)
+        self.napp.int_manager.disable_int_ofpt_error.assert_awaited_once()
+        assert utils_log.error.call_count == 1
+
     async def test_on_table_enabled_error(self, monkeypatch) -> None:
         """Test on_table_enabled error case."""
         assert self.napp.int_manager.flow_builder.table_group == {
@@ -753,29 +820,57 @@ class TestMain:
 
     async def test_on_flow_mod_error(self, monkeypatch) -> None:
         """Test on_flow_mod_error."""
-        api_mock_main, api_mock_int, flow = AsyncMock(), AsyncMock(), MagicMock()
+        api_mock, flow = AsyncMock(), MagicMock()
         flow.cookie = 0xA800000000000001
-        monkeypatch.setattr(
-            "napps.kytos.telemetry_int.main.api",
-            api_mock_main,
-        )
-        monkeypatch.setattr(
-            "napps.kytos.telemetry_int.managers.int.api",
-            api_mock_int,
-        )
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+        monkeypatch.setattr("napps.kytos.telemetry_int.managers.int.api", api_mock)
         evc_id = utils.get_id_from_cookie(flow.cookie)
-        api_mock_main.get_evc.return_value = {
+        api_mock.get_evc.return_value = {
             evc_id: {"metadata": {"telemetry": {"enabled": True}}, "id": evc_id}
         }
-        api_mock_int.get_stored_flows.return_value = {evc_id: [MagicMock()]}
+        api_mock.get_stored_flows.return_value = {evc_id: [MagicMock()]}
         self.napp.int_manager._remove_int_flows_by_cookies = AsyncMock()
 
         event = KytosEvent(content={"flow": flow, "error_command": "add"})
         await self.napp.on_flow_mod_error(event)
 
-        assert api_mock_main.get_evc.call_count == 1
-        assert api_mock_int.get_stored_flows.call_count == 1
-        assert api_mock_int.add_evcs_metadata.call_count == 1
+        assert api_mock.get_evc.call_count == 1
+        assert api_mock.get_stored_flows.call_count == 1
+        assert api_mock.add_evcs_metadata.call_count == 1
+        telemetry = api_mock.add_evcs_metadata.call_args[0][1]["telemetry"]
+        assert not telemetry["enabled"]
+        assert telemetry["status_reason"] == ["ofpt_error"]
+        assert self.napp.int_manager._remove_int_flows_by_cookies.call_count == 1
+
+    async def test_on_flow_mod_error_during_enable(self, monkeypatch) -> None:
+        """An OFPT_ERROR on an INT flow of an EVC whose INT is being enabled
+        reads the EVC once the enable released its lock, so it sees INT
+        enabled and disables it."""
+        api_mock, flow = AsyncMock(), MagicMock()
+        flow.cookie = 0xA800000000000001
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+        monkeypatch.setattr("napps.kytos.telemetry_int.managers.int.api", api_mock)
+        evc_id = utils.get_id_from_cookie(flow.cookie)
+        telemetry = {"enabled": False}
+        api_mock.get_evc.side_effect = lambda *_, **__: {
+            evc_id: {"metadata": {"telemetry": dict(telemetry)}, "id": evc_id}
+        }
+        api_mock.get_stored_flows.return_value = {evc_id: [MagicMock()]}
+        self.napp.int_manager._remove_int_flows_by_cookies = AsyncMock()
+
+        lock = self.napp.int_manager._evcs_lock[evc_id]
+        await lock.acquire()
+        event = KytosEvent(content={"flow": flow, "error_command": "add"})
+        task = asyncio.create_task(self.napp.on_flow_mod_error(event))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        telemetry["enabled"] = True
+        lock.release()
+        await task
+
+        assert api_mock.add_evcs_metadata.call_count == 1
+        written = api_mock.add_evcs_metadata.call_args[0][1]["telemetry"]
+        assert written["status_reason"] == ["ofpt_error"]
         assert self.napp.int_manager._remove_int_flows_by_cookies.call_count == 1
 
     async def test_on_mef_eline_evcs_loaded(self):
@@ -1001,7 +1096,9 @@ class TestMain:
         monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
 
         evc_id = "3766c105686749"
-        api_mock.get_evcs.return_value = {evc_id: {}}
+        api_mock.get_evc.return_value = {
+            evc_id: {"id": evc_id, "metadata": {"telemetry": {"enabled": True}}}
+        }
 
         self.napp.int_manager.check_consistency = AsyncMock(
             side_effect=ProxyPortShared(evc_id, "boom")
@@ -1012,6 +1109,84 @@ class TestMain:
 
         assert response.status_code == 409
         assert "boom" in response.json()["description"]
+
+    async def test_check_consistency_all_int_evcs(self, monkeypatch) -> None:
+        """Test check consistency with no evc_ids checks only INT enabled EVCs."""
+        api_mock = AsyncMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+
+        int_id, no_int_id = "3766c105686749", "16a76ae61b2f46"
+        int_evc = {"id": int_id, "metadata": {"telemetry": {"enabled": True}}}
+        no_int_evc = {"id": no_int_id, "metadata": {}}
+        api_mock.get_evcs.return_value = {int_id: int_evc, no_int_id: no_int_evc}
+        self.napp.int_manager.check_consistency = AsyncMock(return_value={})
+
+        endpoint = f"{self.base_endpoint}/evc/check_consistency"
+        response = await self.api_client.post(endpoint, json={"evc_ids": []})
+
+        assert response.status_code == 200
+        self.napp.int_manager.check_consistency.assert_awaited_once_with(
+            {int_id: int_evc}, "inconsistent", None
+        )
+
+    async def test_check_consistency_evc_ids_int_disabled_skipped(
+        self, monkeypatch
+    ) -> None:
+        """Test check consistency skips the evc_ids with INT disabled, and keeps
+        the not found ones, so they're still reported as not found."""
+        api_mock = AsyncMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+
+        int_id, no_int_id, not_found_id = (
+            "3766c105686749",
+            "16a76ae61b2f46",
+            "16a76ae61b2f47",
+        )
+        int_evc = {"id": int_id, "metadata": {"telemetry": {"enabled": True}}}
+        no_int_evc = {"id": no_int_id, "metadata": {"telemetry": {"enabled": False}}}
+        api_mock.get_evcs.return_value = {int_id: int_evc, no_int_id: no_int_evc}
+        self.napp.int_manager.check_consistency = AsyncMock(return_value={})
+
+        endpoint = f"{self.base_endpoint}/evc/check_consistency"
+        response = await self.api_client.post(
+            endpoint, json={"evc_ids": [int_id, no_int_id, not_found_id]}
+        )
+
+        assert response.status_code == 200
+        self.napp.int_manager.check_consistency.assert_awaited_once_with(
+            {int_id: int_evc, not_found_id: {}}, "inconsistent", None
+        )
+
+    async def test_check_consistency_evc_id_int_disabled(self, monkeypatch) -> None:
+        """Test check consistency with an evc_id with INT disabled."""
+        api_mock = AsyncMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+
+        evc_id = "3766c105686749"
+        api_mock.get_evc.return_value = {evc_id: {"id": evc_id, "metadata": {}}}
+        self.napp.int_manager.check_consistency = AsyncMock()
+
+        endpoint = f"{self.base_endpoint}/evc/check_consistency"
+        response = await self.api_client.post(endpoint, json={"evc_ids": [evc_id]})
+
+        assert response.status_code == 200
+        assert response.json() == {}
+        self.napp.int_manager.check_consistency.assert_not_awaited()
+
+    async def test_check_consistency_no_int_evcs(self, monkeypatch) -> None:
+        """Test check consistency with no evc_ids and no INT enabled EVCs."""
+        api_mock = AsyncMock()
+        monkeypatch.setattr("napps.kytos.telemetry_int.main.api", api_mock)
+
+        api_mock.get_evcs.return_value = {}
+        self.napp.int_manager.check_consistency = AsyncMock()
+
+        endpoint = f"{self.base_endpoint}/evc/check_consistency"
+        response = await self.api_client.post(endpoint, json={"evc_ids": []})
+
+        assert response.status_code == 200
+        assert response.json() == {}
+        self.napp.int_manager.check_consistency.assert_not_awaited()
 
     async def test_evc_expected_flows_retry_error_get_evcs(self, monkeypatch) -> None:
         """Test expected flows with RetryError from get_evcs."""

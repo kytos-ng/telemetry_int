@@ -15,3 +15,6 @@ TABLE_GROUP_ALLOWED = {"evpl", "epl"}
 # Fallback to mef_eline by removing INT flows if an external loop goes down. If
 # the loop goes UP again and the EVC is active, it'll install INT flows
 FALLBACK_TO_MEF_LOOP_DOWN = True
+
+# Timeout in seconds of each per switch INT flows request to flow_manager
+FLOWS_SEND_TIMEOUT = 180
